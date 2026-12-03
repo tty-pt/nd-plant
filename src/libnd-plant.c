@@ -43,43 +43,50 @@
 #define CORE_ET_SIDE_MASK 0x03u
 #endif
 
+#ifdef _WIN32
+static inline char *
+nd_win_stpcpy(char *dst, const char *src)
+{
+	size_t n = strlen(src);
+	memcpy(dst, src, n + 1);
+	return dst + n;
+}
+#ifndef stpcpy
+#define stpcpy nd_win_stpcpy
+#endif
+#endif
+
 #define PLANT_EXTRA 4
 #define PLANT_MASK 0x3
 #define PLANT_HALF (PLANT_MASK >> 1)
 #define PLANTS_SEED 5
 #define PLANT_N(pln, i) ((pln >> (i * 2)) & 3)
 
-// skel
+// skel (32 bytes max in SKEL.data)
 typedef struct plant_skel {
-	struct print_info pi;
-	char const small, big;
-	int16_t tmp_min, tmp_max;
-	uint16_t rn_min, rn_max;
-	unsigned y;
+	struct print_info pi;       /* 8 bytes */
+	char const small, big;      /* 2 bytes */
+	int16_t tmp_min, tmp_max;   /* 4 bytes */
+	uint16_t rn_min, rn_max;    /* 4 bytes */
+	uint8_t y;                  /* 1 byte  */
+	uint8_t small_art, big_art; /* 2 bytes */
+	uint8_t small_col, big_col; /* 2 bytes */
+	uint8_t spec_idx;           /* 1 byte  */
+	nd_plant_skel_genes_t genes;/* 8 bytes */
 } SPLA;
 
-// instance
+_Static_assert(sizeof(SPLA) <= sizeof(((SKEL *)0)->data), "SPLA must fit in SKEL.data");
+
+// instance (obj.data[0] low byte is read as pkt.side by nd-mcp)
 typedef struct {
-	unsigned plid;
-	unsigned size;
+	uint8_t side;
+	uint8_t size;
+	uint16_t plid;
+	uint32_t genome; /* Per-instance deterministic genetic & micro-climate seed */
 } PLA;
 
-enum base_plant {
-	PLANT_PINUS_SILVESTRIS,
-	PLANT_PSEUDOTSUGA_MENZIESII,
-	PLANT_BETULA_PENDULA,
-	PLANT_LINUM_USITATISSIMUM,
-	PLANT_BETULA_PUBESCENS,
-	PLANT_ABIES_ALBA,
-	PLANT_ARTHROCEREUS_RONDONIANUS,
-	PLANT_ACACIA_SENEGAL,
-	PLANT_DAUCUS_CAROTA,
-	PLANT_SOLANUM_LYCOPERSICUM,
-	PLANT_MAX,
-};
-
 static unsigned type_plant, act_chop;
-static unsigned plant_refs[PLANT_MAX];
+static unsigned plant_refs[ND_PLANT_MAX];
 static unsigned gen_plant_n = 0;
 
 static SKEL carrot = {
@@ -139,18 +146,28 @@ static inline unsigned plant_skel_add(
 		char small, char big, 
 		int16_t tmp_min, int16_t tmp_max,
 		uint16_t rn_min, uint16_t rn_max,
-		unsigned y, unsigned drop)
+		unsigned y, unsigned drop,
+		uint8_t small_art, uint8_t big_art,
+		uint8_t small_col, uint8_t big_col,
+		nd_plant_skel_genes_t genes)
 {
 	SKEL skel = {
 		.max_art = max_art,
 		.type = type_plant,
 	};
+	int spec_idx = nd_plant_find_spec(name);
 	SPLA spla = {
 		.pi = { .fg = fg, .flags = pi_flags, },
 		.small = small, .big = big,
 		.tmp_min = tmp_min, .tmp_max = tmp_max,
 		.rn_min = rn_min, .rn_max = rn_max,
-		.y = y,
+		.y = (uint8_t)y,
+		.small_art = small_art ? small_art : ND_PLANT_VAR_MAX,
+		.big_art = big_art ? big_art : ND_PLANT_VAR_MAX,
+		.small_col = small_col,
+		.big_col = big_col,
+		.spec_idx = (uint8_t)(spec_idx >= 0 ? spec_idx : (int)gen_plant_n),
+		.genes = genes,
 	};
 	unsigned id;
 
@@ -161,7 +178,10 @@ static inline unsigned plant_skel_add(
 	if (drop != NOTHING)
 		nd_put(HD_ADROP, &id, &drop);
 
-	plant_refs[gen_plant_n] = id;
+	unsigned ref_slot = (spec_idx >= 0 && (unsigned)spec_idx < ND_PLANT_MAX)
+		? (unsigned)spec_idx : gen_plant_n;
+	if (ref_slot < ND_PLANT_MAX)
+		plant_refs[ref_slot] = id;
 	gen_plant_n ++;
 	return id;
 }
@@ -174,28 +194,33 @@ _plants_add(unsigned where_ref, struct bio *bio, uint64_t v)
 	register int i, n;
 	plant_tile_t pd = * (plant_tile_t *) bio->raw;
 
-        for (i = 0; i < 3; i++, v >>= 4) {
-                n = PLANT_N(pd.n, i);
+	for (i = 0; i < 3; i++, v >>= 4) {
+		n = PLANT_N(pd.n, i);
 
 		if (!n)
 			continue;
 
 		OBJ plant;
 		PLA *pplant = (PLA *) &plant.data;
-		pplant->plid = pd.id[i];
-		pplant->size = n;
-		unsigned ref = object_add(&plant, pd.id[i], where_ref, v);
+		pplant->side = (uint8_t)i;
+		pplant->size = (uint8_t)n;
+		pplant->plid = (uint16_t)pd.id[i];
+		pplant->genome = nd_xxh32_u32((uint32_t)where_ref ^ ((uint32_t)i * 0x9E3779B9u) ^ (uint32_t)v, ND_PLANTS_SEED);
+		uint64_t pv = ((uint64_t)(i & 3) << 6) | (v & 0x3fu) | ((uint64_t)(n & 3u) << 8) | ((uint64_t)pd.id[i] << 16) | ((uint64_t)pplant->genome << 32);
+		unsigned ref = object_add(&plant, pd.id[i], where_ref, pv);
 		if (ref != NOTHING) {
 			OBJ saved;
 			if (nd_get(HD_OBJ, &saved, &ref) == 0) {
 				PLA *spla = (PLA *) &saved.data;
-				spla->plid = pd.id[i];
-				spla->size = n;
+				spla->side = (uint8_t)i;
+				spla->size = (uint8_t)n;
+				spla->plid = (uint16_t)pd.id[i];
+				spla->genome = pplant->genome;
 				nd_put(HD_OBJ, &ref, &saved);
 			}
 			/* Sticks are placed inside the tree container by on_add() */
 		}
-        }
+	}
 }
 
 XY_IMPL(int, on_spawn, unsigned, player_ref,
@@ -228,7 +253,7 @@ XY_IMPL(int, on_examine, unsigned, player_ref, unsigned, ref, unsigned, type)
 
 	nd_get(HD_OBJ, &obj, &ref);
 	PLA *pthing = (PLA *) &obj.data;
-	nd_printf(player_ref, "plant plid %u size %u.\n", pthing->plid, pthing->size);
+	nd_printf(player_ref, "plant plid %u size %u.\n", (unsigned)pthing->plid, (unsigned)pthing->size);
 	return 0;
 }
 
@@ -243,12 +268,63 @@ XY_IMPL(int, on_add, unsigned, ref, unsigned, type, uint64_t, v)
 	nd_get(HD_OBJ, &obj, &ref);
 	nd_get(HD_SKEL, &skel, &obj.skid);
 
+	PLA *pla = (PLA *) &obj.data;
+	SPLA *spla = (SPLA *) &skel.data;
+	if (pla->size == 0 && ((v >> 8) & 3u) != 0) {
+		pla->side = (uint8_t)((v >> 6) & 3u);
+		pla->size = (uint8_t)((v >> 8) & 3u);
+		pla->plid = (uint16_t)((v >> 16) & 0xFFFFu);
+	}
+	if (pla->genome == 0)
+		pla->genome = (uint32_t)(v >> 32) ? (uint32_t)(v >> 32) : nd_xxh32_u32(ref ^ (uint32_t)v, ND_PLANTS_SEED);
+
 	object_drop(ref, obj.skid);
-	unsigned max = skel.max_art;
-	obj.art_id = max ? 1 + (v & 0xf) % max : 0;
+	unsigned stage_max = (pla->size > PLANT_HALF) ? spla->big_art : spla->small_art;
+	if (!stage_max || stage_max > ND_PLANT_ART_VAR_MAX)
+		stage_max = ND_PLANT_ART_VAR_MAX;
+	pos_t room_pos = { 0, 0, 0, 0 };
+	if (obj.location != NOTHING && map_has(obj.location) && map_where(room_pos, obj.location) == 0) {
+		int32_t rx = (int32_t)room_pos[0];
+		int32_t ry = (int32_t)room_pos[1];
+		uint32_t vhash = nd_xxh32_u32((uint32_t)(rx * 73856093 ^ ry * 19349663 ^ (int32_t)pla->side), ND_PLANTS_SEED);
+		obj.art_id = 1u + ((stage_max > 1u) ? (vhash % stage_max) : 0u);
+	} else {
+		obj.art_id = 1 + (unsigned)((pla->genome ^ (uint32_t)(v & 0xffu)) % stage_max);
+	}
 
 	nd_put(HD_OBJ, &ref, &obj);
 	return 0;
+}
+
+static int
+plant_art_decorate(unsigned ref, unsigned type, char *buf, size_t len)
+{
+	OBJ obj;
+	SKEL skel;
+
+	if (type != type_plant || !buf || !len)
+		return 0;
+	if (nd_get(HD_OBJ, &obj, &ref) != 0)
+		return 0;
+	if (nd_get(HD_SKEL, &skel, &obj.skid) != 0)
+		return 0;
+
+	PLA *pla = (PLA *) &obj.data;
+	SPLA *spla = (SPLA *) &skel.data;
+	const char *stage = (pla->size > PLANT_HALF) ? "big" : "small";
+	unsigned stage_max = (pla->size > PLANT_HALF) ? spla->big_art : spla->small_art;
+	if (!stage_max || stage_max > ND_PLANT_ART_VAR_MAX)
+		stage_max = ND_PLANT_ART_VAR_MAX;
+	unsigned art_id = obj.art_id ? ((obj.art_id - 1u) % stage_max) + 1u : 1u;
+
+	char slug[32];
+	size_t i = 0;
+	for (; i < sizeof(slug) - 1 && skel.name[i]; i++)
+		slug[i] = (skel.name[i] == ' ') ? '_' : skel.name[i];
+	slug[i] = '\0';
+
+	snprintf(buf, len, "plant/%s/%s/%u.png", slug, stage, art_id);
+	return 1;
 }
 
 /* The on_icon co-implementation is now a decorator. nd-core owns on_icon and
@@ -279,116 +355,20 @@ plant_icon_decorate(struct icon i, unsigned ref, unsigned type,
 	return i;
 }
 
-static inline unsigned char
-plant_noise(unsigned *plid, coord_t tmp, ucoord_t rn, uint32_t v, unsigned plant_ref)
-{
-	SKEL skel;
-	nd_get(HD_SKEL, &skel, &plant_ref);
-	SPLA *pl = (SPLA *) &skel.data;
-
-        if (v >= (NOISE_MAX >> pl->y))
-                return 0;
-	/* if (((v >> 6) ^ (v >> 3) ^ v) & 1) */
-	/* 	return 0; */
-
-	if (tmp < pl->tmp_max && tmp > pl->tmp_min
-	    && rn < pl->rn_max && rn > pl->rn_min) {
-		*plid = plant_ref;
-		v = (v >> 1) & PLANT_MASK;
-		if (v == 3)
-			v = 0;
-                return v;
-	}
-
-	return 0;
-}
-
-static inline void
-plants_noise(plant_tile_t *pd, uint32_t ty, coord_t tmp, ucoord_t rn, unsigned n)
-{
-	uint32_t v = ty;
-	register int cpln;
-	unsigned *idc = pd->id;
-	unsigned ref;
-	unsigned pdn = 0;
-
-	for (int i = 0; i < PLANT_MAX; i++) {
-		if (idc >= &pd->id[n]) {
-			break;
-		}
-
-		ref = plant_refs[i];
-
-		if (!v)
-			v = XXH32((const char *) &ty, sizeof(ty), ref);
-
-		cpln = plant_noise(idc, tmp, rn, v, ref);
-
-		if (cpln) {
-			pdn = (pdn << 2) | (cpln & 3);
-			idc++;
-		}
-		v >>= 8;
-	}
-	pd->max = *idc;
-	pd->n = pdn;
-}
-
-static void
-plants_shuffle(plant_tile_t *pd, morton_t v)
-{
-        unsigned char apln[3] = {
-                pd->n & 3,
-                (pd->n >> 2) & 3,
-                (pd->n >> 4) & 3,
-        };
-	register unsigned char i;
-	unsigned aux, pdn = 0;
-
-        /* i < 3, not i <= 3: this is one bubble pass over a THREE-element
-	 * array, swapping adjacent pairs (0,1) then (1,2). The bound was `<= 3`,
-	 * so the third iteration read and wrote apln[3] -- one byte past a
-	 * 3-byte stack array -- and pd->id[3], one word past a 3-element
-	 * member. That 1-byte stack overflow is what tripped
-	 * __stack_chk_fail during the all-19 boot: vanilla's on_new_player
-	 * teleports the new player, st_room_at() generates noise, on_noise
-	 * reaches plants_shuffle(), and the engine died with
-	 * "*** stack smashing detected ***" before mcp_auth_success ever ran.
-	 * Latent in nd-plant since the initial commit (main.c) -- nothing
-	 * implemented on_noise, so the function had never run. */
-        for (i = 1; i < 3; i++) {
-		pdn = pdn << 2;
-
-                if (v & i)
-                        continue;
-
-                aux = pd->id[i - 1];
-                pd->id[i - 1] = pd->id[i];
-                pd->id[i] = aux;
-
-                aux = apln[i - 1];
-                apln[i - 1] = apln[i];
-                apln[i] = aux;
-        }
-
-	pd->n = apln[0] | (apln[1] << 2) | (apln[2] << 4);
-}
-
 static struct bio
 plant_noise_decorate(struct bio r, uint32_t he, uint32_t w, uint32_t tm, uint32_t cl)
 {
 	plant_tile_t pd;
-	pd.max = 0;
 	(void) cl;
-	if (he > w) {
-		r.ty = XXH32(&tm, sizeof(uint32_t), PLANTS_SEED);
-		plants_noise(&pd, r.ty, r.tmp, r.rn, 3);
-		plants_shuffle(&pd, ~(r.ty >> 8));
+	if (r.raw[14] == 0xC07E0001u) {
+		uint32_t pk = (uint32_t)r.raw[15];
+		uint8_t canopy_u8 = (uint8_t)(pk & 0xFFu);
+		uint8_t rock_u8   = (uint8_t)((pk >> 8u) & 0xFFu);
+		r.ty = nd_plant_eval_cover(&pd, he, w, r.is_water, r.bio_idx, tm, r.tmp, r.rn,
+		                           canopy_u8, rock_u8, plant_refs);
 	} else {
-		memset(pd.id, 0, sizeof(pd.id));
-		pd.n = 0;
+		r.ty = nd_plant_noise_eval_bio(&pd, he, w, r.is_water, r.bio_idx, tm, r.tmp, r.rn, plant_refs);
 	}
-
 	memcpy(r.raw, &pd, sizeof(pd));
 	return r;
 }
@@ -402,16 +382,23 @@ plant_empty_tile_decorate(view_tile_t t, unsigned side, sic_str_t ss)
 	side &= CORE_ET_SIDE_MASK;
 
 	if (PLANT_N(pd.n, side)) {
-		SKEL skel;
-		nd_get(HD_SKEL, &skel, &pd.id[side]);
+		SKEL skel = {0};
+		if (!pd.id[side] || nd_get(HD_SKEL, &skel, &pd.id[side]) != 0
+		    || skel.type != type_plant) {
+			*b++ = ' ';
+			*b = '\0';
+			return ss;
+		}
 		SPLA *pl = (SPLA *) &skel.data;
+		unsigned fg = ((unsigned)pl->pi.fg < sizeof(ansi_fg) / sizeof(ansi_fg[0]))
+			? (unsigned)pl->pi.fg : (unsigned)GREEN;
 
 		if (pl->pi.flags & BOLD)
 			b = stpcpy(b, ANSI_BOLD);
-		b = stpcpy(b, ansi_fg[pl->pi.fg]);
+		b = stpcpy(b, ansi_fg[fg]);
 		*b++ = PLANT_N(pd.n, side) > PLANT_HALF
 			? pl->big : pl->small;
-		b = stpcpy(b, ansi_fg[pl->pi.fg]);
+		b = stpcpy(b, ansi_fg[fg]);
 		if (pl->pi.flags & BOLD)
 			b = stpcpy(b, ANSI_RESET_BOLD);
 		*b = '\0';
@@ -525,8 +512,38 @@ plant_row(const char *const *f, size_t n, void *user)
 	else if (!strcmp(f[11], "tomato"))
 		drop = drops->tomato;
 
+	int spec_idx = nd_plant_find_spec(name);
+	uint8_t small_art = (n > 12) ? (uint8_t)atoi(f[12]) : (spec_idx >= 0 ? s_nd_plant_specs[spec_idx].small_art : ND_PLANT_VAR_MAX);
+	uint8_t big_art   = (n > 13) ? (uint8_t)atoi(f[13]) : (spec_idx >= 0 ? s_nd_plant_specs[spec_idx].big_art   : ND_PLANT_VAR_MAX);
+	uint8_t small_col = (n > 14) ? (uint8_t)atoi(f[14]) : (spec_idx >= 0 ? s_nd_plant_specs[spec_idx].small_col : 1);
+	uint8_t big_col   = (n > 15) ? (uint8_t)atoi(f[15]) : (spec_idx >= 0 ? s_nd_plant_specs[spec_idx].big_col   : 1);
+
+	nd_plant_skel_genes_t genes = (spec_idx >= 0) ? s_nd_plant_specs[spec_idx].genes.skel : (nd_plant_skel_genes_t){
+		.foliage_type = ND_PLANT_FOLIAGE_BROADLEAF,
+		.bark_type = ND_PLANT_BARK_FISSURED,
+		.accent_type = ND_PLANT_ACCENT_NONE,
+		.stem_count = 1,
+		.trunk_r_pct = 55,
+		.clear_bole_pct = 30,
+		.apical_dom = 128,
+		.bough_count = 7,
+		.branch_pitch = 90,
+		.gnarl_weeping = 0x42,
+	};
+	if (n > 16) genes.foliage_type   = (uint8_t)(atoi(f[16]) & 0x0Fu);
+	if (n > 17) genes.bark_type      = (uint8_t)(atoi(f[17]) & 0x0Fu);
+	if (n > 18) genes.accent_type    = (uint8_t)(atoi(f[18]) & 0x0Fu);
+	if (n > 19) genes.stem_count     = (uint8_t)(atoi(f[19]) & 0x0Fu);
+	if (n > 20) genes.trunk_r_pct    = (uint8_t)atoi(f[20]);
+	if (n > 21) genes.clear_bole_pct = (uint8_t)atoi(f[21]);
+	if (n > 22) genes.apical_dom     = (uint8_t)atoi(f[22]);
+	if (n > 23) genes.bough_count    = (uint8_t)atoi(f[23]);
+	if (n > 24) genes.branch_pitch   = (uint8_t)atoi(f[24]);
+	if (n > 25) genes.gnarl_weeping  = (uint8_t)atoi(f[25]);
+
 	plant_skel_add(name, max_art, fg, pi_flags, small, big,
-			tmp_min, tmp_max, rn_min, rn_max, y, drop);
+			tmp_min, tmp_max, rn_min, rn_max, y, drop,
+			small_art, big_art, small_col, big_col, genes);
 	return 0;
 }
 
@@ -572,4 +589,5 @@ xy_install(void)
 	core_noise_decorate(plant_noise_decorate);
 	core_empty_tile_decorate(plant_empty_tile_decorate);
 	core_icon_decorate(plant_icon_decorate);
+	core_art_decorate(plant_art_decorate);
 }

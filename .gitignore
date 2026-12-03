@@ -2,3 +2,6 @@
 *.d
 *.so
 /man
+/assets/
+/skills/
+**/__pycache__/
